@@ -2,6 +2,7 @@
 #![no_main]
 
 mod framebuffer;
+mod xspi;
 
 use defmt::*;
 use embassy_executor::Spawner;
@@ -26,8 +27,8 @@ static FBUF: Framebuffer = Framebuffer::new();
 #[unsafe(link_section = ".xspiflash")]
 static FRUIT: &str = "banana";
 
-#[unsafe(link_section = ".xspiflash")]
-static ARRAY: [u8; 300000] = [0x77; 300000];
+// #[unsafe(link_section = ".xspiflash")]
+// static ARRAY: [u32; 75000] = [0xcafebabe; 75000];
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
@@ -71,11 +72,11 @@ async fn main(_spawner: Spawner) {
         config.rcc.pll2 = Some(Pll {
             source: PllSource::HSE,
             prediv: Pllm::DIV2,
-            mul: PllMul::MUL50,
+            mul: PllMul::MUL25,
             divp: None,
             divq: None,
             divr: None,
-            divs: Some(Plldivst::DIV8),
+            divs: Some(Plldivst::DIV3),
             divt: None
         });
     }
@@ -83,9 +84,18 @@ async fn main(_spawner: Spawner) {
 
     // Init XSPI clocks: select PLL2.S for the AHB and enable XSPI on AHB5.
     // This is here so all the clock config is in one place
-    pac::RCC.ahbperckselr().write(|w| w.set_xspi2sel(Xspisel::PLL2_S)); // Tell it to clock from pll2
-    pac::RCC.ahb5enr().modify(|w| w.set_xspi2en(true)); // Enable the clock on abh5
-    pac::PWR.csr2().modify(|r| r.set_en_xspim2(true)); // Power it as well
+    pac::RCC.ahbperckselr().write(|w| { // Tell them to clock from pll2
+        w.set_xspi1sel(Xspisel::PLL2_S);
+        w.set_xspi2sel(Xspisel::PLL2_S);
+    });
+    pac::RCC.ahb5enr().modify(|w| { // Enable the clock on abh5
+        w.set_xspi1en(true);
+        w.set_xspi2en(true);
+    });
+    pac::PWR.csr2().modify(|r| { // Power them as well
+        r.set_en_xspim1(true);
+        r.set_en_xspim2(true);
+    });
 
     info!("Hello World!");
 
@@ -120,12 +130,19 @@ async fn main(_spawner: Spawner) {
 
     loop {
         info!("hi");
-        info!("{}", FRUIT);
-        info!("{}", ARRAY[218934]);
+        do_something_in_flash();
+        info!("fn addr: {:x}", do_something_in_flash as *const ());
 
+        info!("Reading a word");
         unsafe {
-            let p = 0x7000_1230 as *const u32;
-            info!("{}", *p);
+            let p = 0x9000_6001 as *const u8;
+            info!("The word: {:x}", *p);
+        }
+
+        info!("Writing a word");
+        unsafe {
+            let p = 0x9000_6001 as *mut u8;
+            *p = 0x82;
         }
         //led.set_high();
         Timer::after_millis(1000).await;
@@ -178,8 +195,8 @@ fn set_pins(p: Peripherals) -> (Ltdc<'static, LTDC>, Output<'static>, Output<'st
 
     {
         use embassy_stm32::xspi::*;
-        bind_peri_pin!(XSPI2, p, PN0 => DQS0Pin);
         bind_peri_pin!(XSPI2, p, PN1 => NCSPin);
+        bind_peri_pin!(XSPI2, p, PN0 => DQS0Pin);
         bind_peri_pin!(XSPI2, p, PN6 => CLKPin);
         bind_peri_pin!(XSPI2, p, PN2 => D0Pin);
         bind_peri_pin!(XSPI2, p, PN3 => D1Pin);
@@ -189,6 +206,30 @@ fn set_pins(p: Peripherals) -> (Ltdc<'static, LTDC>, Output<'static>, Output<'st
         bind_peri_pin!(XSPI2, p, PN9 => D5Pin);
         bind_peri_pin!(XSPI2, p, PN10 => D6Pin);
         bind_peri_pin!(XSPI2, p, PN11 => D7Pin);
+    }
+
+    {
+        use embassy_stm32::xspi::*;
+        bind_peri_pin!(XSPI1, p, PO0 => NCSPin);
+        bind_peri_pin!(XSPI1, p, PO2 => DQS0Pin);
+        bind_peri_pin!(XSPI1, p, PO3 => DQS1Pin);
+        bind_peri_pin!(XSPI1, p, PO4 => CLKPin);
+        bind_peri_pin!(XSPI1, p, PP0 => D0Pin);
+        bind_peri_pin!(XSPI1, p, PP1 => D1Pin);
+        bind_peri_pin!(XSPI1, p, PP2 => D2Pin);
+        bind_peri_pin!(XSPI1, p, PP3 => D3Pin);
+        bind_peri_pin!(XSPI1, p, PP4 => D4Pin);
+        bind_peri_pin!(XSPI1, p, PP5 => D5Pin);
+        bind_peri_pin!(XSPI1, p, PP6 => D6Pin);
+        bind_peri_pin!(XSPI1, p, PP7 => D7Pin);
+        bind_peri_pin!(XSPI1, p, PP8 => D8Pin);
+        bind_peri_pin!(XSPI1, p, PP9 => D9Pin);
+        bind_peri_pin!(XSPI1, p, PP10 => D10Pin);
+        bind_peri_pin!(XSPI1, p, PP11 => D11Pin);
+        bind_peri_pin!(XSPI1, p, PP12 => D12Pin);
+        bind_peri_pin!(XSPI1, p, PP13 => D13Pin);
+        bind_peri_pin!(XSPI1, p, PP14 => D14Pin);
+        bind_peri_pin!(XSPI1, p, PP15 => D15Pin);
     }
 
     let ltdc = init_ltdc(p.LTDC);
@@ -201,76 +242,17 @@ fn set_pins(p: Peripherals) -> (Ltdc<'static, LTDC>, Output<'static>, Output<'st
 }
 
 fn init_xspi() {
-    use embassy_stm32::pac as pac;
+    xspi::setup_mx66();
+    xspi::engage_spi_mmap();
+    info!("mmap!");
 
-    pac::XSPI2.cr().modify(|w| { w.set_en(false); }); // Disable it so we can set it up
-
-    init_xspi_111(); // Put it into 111 mode
-    //init_discovery_board_flash(Fmode::B_0X0); // Indirect writes, so we can set up octospi
-
-    init_discovery_board_flash(Fmode::B_0X3); // Memory-mapped mode
-
-    pac::XSPI2.cr().modify(|w| w.set_en(true)); // And rock and roll!
-    while pac::XSPI2.sr().read().busy() {} // Wait for clocks to figure it out
-
-    // Now we want to write some registers. First send WREN:
-
+    xspi::setup_aps256();
+    xspi::engage_psram_mmap();
 }
 
-fn init_discovery_board_flash(fmode: Fmode) {
-    use embassy_stm32::pac as pac;
-    use embassy_stm32::pac::xspi::vals::*;
-
-    // Actual chip setup for the discovery board flash
-    pac::XSPI2.dcr1().modify(|w| {
-        w.set_devsize(26); // 128 megs is 2^27 bytes, which is 2^(thisreg + 1)
-        w.set_mtyp(Mtyp::B_0X1); // Otherwise known as Macronix
-        w.set_csht(Csht::from_bits(2)); // How long does CS stay high, which isn't really needed but cubemx specifies it
-        w.set_frck(false); // Weirdly required. The chip _really_ doesn't like a free-running clock
-        w.set_ckmode(Ckmode::from_bits(0)); // "Low"
-    });
-
-    pac::XSPI2.cr().modify(|w| {
-        w.set_fthres(Fthres::from_bits(4)); // FIFO threshold
-        w.set_cssel(Cssel::B_0X0); // NCS1, which is PN1 today
-        w.set_fmode(fmode);
-    });
-
-    pac::XSPI2.tcr().modify(|w| w.set_dcyc(8)); // 8 dummy cycles
-}
-
-fn init_xspi_111() {
-    use embassy_stm32::pac as pac;
-    use embassy_stm32::pac::xspi::vals::*;
-
-    // Set up the CCR for 1-1-1 mode temporarily
-    pac::XSPI2.ccr().modify(|w| {
-        w.set_imode(CcrImode::B_0X1);
-        w.set_admode(CcrAdmode::B_0X1);
-        w.set_dmode(CcrDmode::B_0X1);
-
-        w.set_isize(CcrIsize::B_0X0);
-        w.set_adsize(CcrAdsize::B_0X3);
-    });
-
-    pac::XSPI2.ir().write(|r| r.set_instruction(0x0c));
-}
-
-fn init_xspi_111_cfg(command: Option<u8>, address: Option<u16>, data: Option<u8>) {
-    use embassy_stm32::pac as pac;
-    use embassy_stm32::pac::xspi::vals::*;
-
-    // Set up the WCCR to send this command
-    pac::XSPI2.wccr().modify(|w| {
-        w.set_imode(WccrImode::B_0X1);
-        w.set_admode(WccrAdmode::B_0X1);
-        w.set_dmode(WccrDmode::B_0X1);
-
-        w.set_isize(WccrIsize::B_0X0);
-        w.set_adsize(WccrAdsize::B_0X3);
-    });
-
-    pac::XSPI2.ir().write(|r| r.set_instruction(0x0c));
+#[unsafe(link_section = ".xspiflash")]
+fn do_something_in_flash() {
+    info!("Hello from flash")
 }
 
 fn init_ltdc(ltdc: Peri<LTDC>) -> Ltdc<LTDC> {
