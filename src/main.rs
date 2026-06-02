@@ -3,25 +3,30 @@
 
 mod framebuffer;
 mod xspi;
+mod phase;
+mod atari;
+mod snes;
 
 use defmt::*;
 use embassy_executor::Spawner;
-use embassy_stm32::gpio::{AfType, Flex, Level, Output, OutputType, Speed};
+use embassy_stm32::gpio::{AfType, Flex, Input, Level, Output, OutputType, Pull, Speed};
 use embassy_stm32::time::Hertz;
 use embassy_stm32::{pac, Config, Peri, Peripherals};
 use embassy_stm32::dma::AnyChannel;
 use embassy_stm32::interrupt::HPDMA1_CHANNEL0;
 use embassy_stm32::ltdc::Ltdc;
 use embassy_stm32::pac::HPDMA1;
-use embassy_stm32::pac::rcc::vals::{Plldivst, Pllm};
-use embassy_stm32::pac::xspi::vals::{CcrAdmode, CcrAdsize, CcrDmode, CcrImode, CcrIsize, Ckmode, Csht, Cssel, Fmode, Fthres, Mtyp};
+use embassy_stm32::pac::rcc::vals::{Plldiv, Plldivst, Pllm};
+//use embassy_stm32::pac::xspi::vals::{CcrAdmode, CcrAdsize, CcrDmode, CcrImode, CcrIsize, Ckmode, Csht, Cssel, Fmode, Fthres, Mtyp};
 use embassy_stm32::peripherals::{HPDMA1_CH0, LTDC, PN6, XSPI2};
-use embassy_stm32::rcc::mux::Xspisel;
+use embassy_stm32::rcc::mux::{Spi45sel, Xspisel};
 use embassy_time::Timer;
 use {defmt_rtt as _, panic_probe as _};
+use crate::atari::{Atari, AtariState};
 use crate::framebuffer::Framebuffer;
+use crate::snes::Snes;
 
-#[unsafe(link_section = ".axisram")]
+#[unsafe(link_section = ".xspiram")]
 static FBUF: Framebuffer = Framebuffer::new();
 
 #[unsafe(link_section = ".xspiflash")]
@@ -74,7 +79,7 @@ async fn main(_spawner: Spawner) {
             prediv: Pllm::DIV2,
             mul: PllMul::MUL25,
             divp: None,
-            divq: None,
+            divq: Some(Plldiv::DIV20),
             divr: None,
             divs: Some(Plldivst::DIV3),
             divt: None
@@ -91,15 +96,19 @@ async fn main(_spawner: Spawner) {
     pac::RCC.ahb5enr().modify(|w| { // Enable the clock on abh5
         w.set_xspi1en(true);
         w.set_xspi2en(true);
+        w.set_dma2den(true);
     });
     pac::PWR.csr2().modify(|r| { // Power them as well
         r.set_en_xspim1(true);
         r.set_en_xspim2(true);
     });
+    // Clock and enable spi4
+    pac::RCC.apb2perckselr().write(|r| r.set_spi45sel(Spi45sel::PLL2_Q));
+    pac::RCC.apb2enr().write(|r| r.set_spi4en(true));
 
     info!("Hello World!");
 
-    let (mut ltdc, mut backlight, mut enable) = set_pins(p);
+    let (mut ltdc, mut backlight, mut enable, mut atari, mut snes) = set_pins(p);
     backlight.set_high();
     Timer::after_millis(10).await;
     enable.set_high();
@@ -118,8 +127,13 @@ async fn main(_spawner: Spawner) {
 
     ltdc.enable();
 
-    FBUF.put_pixel(100, 100, 0xffff);
-    FBUF.clear(0);
+    // for n in 0..(320 * 240) {
+    //     poke(0x9000_0000 + n * 2, 0b00000_000100_00010);
+    // }
+    // FBUF.put_pixel(100, 100, 0xffff);
+    //FBUF.clear(0);
+    FBUF.fill_rect(0, 0, 320, 240, 0);
+    Framebuffer::wait();
     // FBUF.fill_rect(50, 50, 50, 50, 0b00000_111111_11111);
     FBUF.circle(160, 120, 119, 0b11111_000000_11111);
     // FBUF.fill_rect(220, 150, 70, 30, 0b10000_111111_10000);
@@ -128,24 +142,63 @@ async fn main(_spawner: Spawner) {
     // FBUF.fill_rect(0, 50, 320, 1, 0xffff);
     FBUF.display();
 
+    let mut prev_state = AtariState::default();
+
     loop {
-        info!("hi");
-        do_something_in_flash();
-        info!("fn addr: {:x}", do_something_in_flash as *const ());
+        // info!("hi");
+        // do_something_in_flash();
+        // info!("fn addr: {:x}", do_something_in_flash as *const ());
+        //
+        // let base = 0x9020_0300;
+        //
+        // for off in 0..64000 {
+        //     poke(base + off * 2, (0x0000babe + off) as u16)
+        // }
+        //
+        // let mut bad = None;
+        // for off in 0..64000 {
+        //     let p = peek(base + off * 2);
+        //     if p != (0x0000babe + off) as u16 {
+        //         bad = Some((off * 2, (0x0000babe + off) as u16, p));
+        //         break;
+        //     }
+        // }
+        // if let Some((off, expected, received)) = bad {
+        //     info!("Bad read at {:x}: expected {:x} received {:x}", off, expected, received)
+        // } else {
+        //     info!("read 64000 halfwords fine")
+        // }
 
-        info!("Reading a word");
-        unsafe {
-            let p = 0x9000_6001 as *const u8;
-            info!("The word: {:x}", *p);
-        }
-
-        info!("Writing a word");
-        unsafe {
-            let p = 0x9000_6001 as *mut u8;
-            *p = 0x82;
-        }
         //led.set_high();
-        Timer::after_millis(1000).await;
+        if let Some(atari) = atari.as_ref() {
+            let current = atari.read();
+            if current != prev_state {
+                info!("{}", current);
+            }
+            prev_state = current;
+        }
+
+        if let Some(snes) = snes.as_mut() {
+            info!("{}", snes.read())
+        }
+
+        Timer::after_millis(50).await;
+        // Timer::after_millis(1000).await;
+    }
+    info!("bye")
+}
+
+fn poke(addr: u32, val: u16) {
+    unsafe {
+        let p = addr as *mut u16;
+        *p = val;
+    }
+}
+
+fn peek(addr: u32) -> u16 {
+    unsafe {
+        let p = addr as *const u16;
+        *p
     }
 }
 
@@ -160,7 +213,7 @@ macro_rules! bind_peri_pin {
     };
 }
 
-fn set_pins(p: Peripherals) -> (Ltdc<'static, LTDC>, Output<'static>, Output<'static>) {
+fn set_pins(p: Peripherals) -> (Ltdc<'static, LTDC>, Output<'static>, Output<'static>, Option<Atari>, Option<Snes>) {
     {
         use embassy_stm32::ltdc::*;
         bind_peri_pin!(LTDC, p, PF9 => R0Pin);
@@ -236,19 +289,53 @@ fn set_pins(p: Peripherals) -> (Ltdc<'static, LTDC>, Output<'static>, Output<'st
     let backlight = Output::new(p.PG15, Level::High, Speed::Low);
     let enable = Output::new(p.PE15, Level::High, Speed::Low);
 
+    /*
+        PMOD1 - PE10
+        PMOD2 - PE14
+        PMOD3 - PE13
+        PMOD4 - PE12
+        PMOD11 - PD12
+        PMOD12 - PD13
+     */
+    // let atari = {
+    //     let up = Input::new(p.PE14, Pull::Up);
+    //     let down = Input::new(p.PD12, Pull::Up);
+    //     let left = Input::new(p.PE12, Pull::Up);
+    //     let right = Input::new(p.PE13, Pull::Up);
+    //     let button = Input::new(p.PE10, Pull::Up);
+    //     Atari::new(up, down, left, right, button)
+    // };
+
+    let snes = {
+        let latch = Output::new(p.PE10, Level::High, Speed::High);
+        let clk = Output::new(p.PE12, Level::Low, Speed::High);
+        let data = Input::new(p.PE13, Pull::Down);
+        Snes::new(clk, data, latch)
+        // use embassy_stm32::spi::*;
+        // bind_peri_pin!(SPI4, p, PE10 => CsPin);
+        // bind_peri_pin!(SPI4, p, PE13 => MisoPin);
+        // bind_peri_pin!(SPI4, p, PE12 => SckPin);
+    };
+
     init_xspi();
 
-    (ltdc, backlight, enable)
+    (ltdc, backlight, enable, None, Some(snes))
 }
 
 fn init_xspi() {
     xspi::setup_mx66();
-    xspi::engage_spi_mmap();
-    info!("mmap!");
+    xspi::engage_flash_mmap();
 
     xspi::setup_aps256();
     xspi::engage_psram_mmap();
 }
+
+// let cmd = xspi::psram_cmd();
+// //cmd.write(pac::XSPI1, 0xc0, Some(8), Some(0b0000_1101));
+// for n in 0..5 {
+//     info!("reg {}: {:x}", n, cmd.read(pac::XSPI1, 0x40, Some(n)));
+// }
+// info!("reg {}: {:x}", 8, cmd.read(pac::XSPI1, 0x40, Some(8)));
 
 #[unsafe(link_section = ".xspiflash")]
 fn do_something_in_flash() {
